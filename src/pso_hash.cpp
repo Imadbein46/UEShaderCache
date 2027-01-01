@@ -19,6 +19,10 @@ void RememberRootSignature(void* rs, const void* blob, size_t length) {
 }
 
 // ------------------------------------------------------------------ hashing helpers
+// D3D12_PIPELINE_STATE_FLAGS bit 0, ignored for identity. Microsoft's headers call it
+// ..._FLAG_TOOL_DEBUG and MinGW's ..._FLAG_DEBUG, so neither name builds everywhere.
+static constexpr UINT kToolDebugFlag = 0x1;
+
 // Sub-object types newer than the MinGW / older SDK headers.
 enum : int {
     SUBOBJ_DEPTH_STENCIL2 = 26, SUBOBJ_RASTERIZER1 = 27, SUBOBJ_RASTERIZER2 = 28,
@@ -102,14 +106,14 @@ uint64_t HashGraphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
     H.inputLayout(d.InputLayout);
     H.u32(d.IBStripCutValue); H.u32(d.PrimitiveTopologyType);
     H.u32(d.NumRenderTargets); H.renderTargets(d.RTVFormats, d.NumRenderTargets); H.u32(d.DSVFormat);
-    H.pod(d.SampleDesc); H.u32(d.NodeMask); H.u32(d.Flags & ~D3D12_PIPELINE_STATE_FLAG_DEBUG);
+    H.pod(d.SampleDesc); H.u32(d.NodeMask); H.u32(d.Flags & ~kToolDebugFlag);
     return H.h;
 }
 
 uint64_t HashCompute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d) {
     Hasher H; H.u32('C');
     H.rootSig(d.pRootSignature);
-    H.bytecode(d.CS); H.u32(d.NodeMask); H.u32(d.Flags & ~D3D12_PIPELINE_STATE_FLAG_DEBUG);
+    H.bytecode(d.CS); H.u32(d.NodeMask); H.u32(d.Flags & ~kToolDebugFlag);
     return H.h;
 }
 
@@ -172,7 +176,7 @@ uint64_t HashStream(const D3D12_PIPELINE_STATE_STREAM_DESC& sd) {
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:  H.inputLayout(*(const D3D12_INPUT_LAYOUT_DESC*)data); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: H.viewInstancing(*(const D3D12_VIEW_INSTANCING_DESC*)data); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: break; // driver blob, not part of identity
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: H.u32(*(const UINT*)data & ~D3D12_PIPELINE_STATE_FLAG_DEBUG); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: H.u32(*(const UINT*)data & ~kToolDebugFlag); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: H.blend(data); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: H.depthStencil<D3D12_DEPTH_STENCIL_DESC>(data); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: H.depthStencil<D3D12_DEPTH_STENCIL_DESC1>(data); break;
