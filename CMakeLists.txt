@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(UEShaderCache VERSION 1.0.0 LANGUAGES C CXX)
+project(UEShaderCache VERSION 1.1.0 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,11 +19,36 @@ add_library(minhook STATIC
     ${MINHOOK_DIR}/src/hde/hde64.c)
 target_include_directories(minhook PUBLIC ${MINHOOK_DIR}/include)
 
+# ---- D3D12 headers ---------------------------------------------------------------------
+# MinGW-w64 older than 12 lacks pipeline libraries (Ubuntu 24.04 ships 11). Fetch two
+# pinned, checksummed headers in that case. Offline: -DUSC_D3D12_HEADER_DIR=<dir>.
+set(USC_D3D12_HEADER_DIR "" CACHE PATH "Directory with a newer d3d12.h and d3dcommon.h")
+if(MINGW AND NOT USC_D3D12_HEADER_DIR)
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles("#include <windows.h>
+        #include <d3d12.h>
+        int main() { ID3D12PipelineLibrary1* a = nullptr; ID3D12Device2* b = nullptr; return a || b; }"
+        USC_SYSTEM_D3D12_OK)
+    if(NOT USC_SYSTEM_D3D12_OK)
+        set(USC_D3D12_HEADER_DIR ${CMAKE_BINARY_DIR}/d3d12-headers)
+        set(url https://raw.githubusercontent.com/mingw-w64/mingw-w64/v12.0.0/mingw-w64-headers/include)
+        file(DOWNLOAD ${url}/d3d12.h ${USC_D3D12_HEADER_DIR}/d3d12.h TLS_VERIFY ON
+             EXPECTED_HASH SHA256=736975a5cd80870fbf129c19109270f71f084e759747370ed59692c9653bcccb)
+        file(DOWNLOAD ${url}/d3dcommon.h ${USC_D3D12_HEADER_DIR}/d3dcommon.h TLS_VERIFY ON
+             EXPECTED_HASH SHA256=7930b1be14441fc5d08af72ffd167b4869f6a8c633642c8ecf0c3c3a6015f10e)
+    endif()
+endif()
+if(USC_D3D12_HEADER_DIR)
+    include_directories(BEFORE ${USC_D3D12_HEADER_DIR})
+endif()
+
 # ---- Plugin ---------------------------------------------------------------------------
 add_library(UEShaderCache SHARED
     src/dllmain.cpp
     src/common.cpp
     src/d3d12_cache.cpp
+    src/pso_hash.cpp
+    src/engine_ini.cpp
     src/ue_cvars.cpp
     src/dstorage_tune.cpp
     src/version.rc)
@@ -51,3 +76,17 @@ elseif(MSVC)
 endif()
 
 install(TARGETS UEShaderCache RUNTIME DESTINATION . LIBRARY DESTINATION .)
+
+# ---- Tests ----------------------------------------------------------------------------
+option(USC_BUILD_TESTS "Build the unit tests" OFF)
+if(USC_BUILD_TESTS)
+    enable_testing()
+    add_executable(usc_tests tests/unit.cpp src/common.cpp src/pso_hash.cpp src/engine_ini.cpp src/ue_cvars.cpp)
+    target_include_directories(usc_tests PRIVATE src)
+    target_compile_definitions(usc_tests PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+    target_link_libraries(usc_tests PRIVATE version shell32)
+    if(MINGW)
+        target_link_options(usc_tests PRIVATE -static)
+    endif()
+    add_test(NAME unit COMMAND usc_tests)
+endif()

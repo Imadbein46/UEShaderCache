@@ -5,20 +5,16 @@
 // the game gets that far. Ultimate ASI Loader loads .asi plugins from DllMain of a proxy DLL
 // (dinput8/version/winmm...) which happens before the game's entry point runs -> we're early enough.
 //
-// We write into a dedicated [SystemSettings] + [ConsoleVariables] block wrapped in marker comments so
-// repeated runs update in place and users can remove it cleanly.
+// The merge rules (the user's own values win, removal, encodings) live in engine_ini.cpp.
 
 #include "ue_cvars.h"
+#include "engine_ini.h"
 #include <string>
 #include <vector>
-#include <sstream>
 
 namespace usc::ue {
 
-static const char* kBegin = "; >>> UEShaderCache BEGIN (auto-generated, edit UEShaderCache.ini instead)";
-static const char* kEnd   = "; <<< UEShaderCache END";
-
-struct KV { std::string key, value; };
+using ini::KV;
 
 static std::vector<KV> BuildCVars(const UEInfo& ue) {
     const Config& c = GetConfig();
@@ -107,97 +103,89 @@ static std::vector<KV> BuildCVars(const UEInfo& ue) {
         v.push_back({"s.PriorityAsyncLoadingExtraTime", "8.0"});
         v.push_back({"s.LevelStreamingComponentsRegistrationGranularity", "5"});
         v.push_back({"s.LevelStreamingComponentsUnregistrationGranularity", "5"});
-        v.push_back({"r.Streaming.PoolSize", "0"});         // 0 = unlimited texture pool (no evictions -> no re-uploads)
         v.push_back({"r.Streaming.UseAllMips", "0"});
         v.push_back({"r.Streaming.FramesForFullUpdate", "1"});
         v.push_back({"r.Streaming.LimitPoolSizeToVRAM", "1"});
     }
+    // Off unless asked for: an unlimited pool (0) can exhaust VRAM on smaller cards.
+    if (c.ueTexturePoolMB >= 0)
+        v.push_back({"r.Streaming.PoolSize", std::to_string(c.ueTexturePoolMB)});
     return v;
 }
 
-static bool IsMarkerBegin(const std::string& l) { return l.find(">>> UEShaderCache BEGIN") != std::string::npos; }
-static bool IsMarkerEnd  (const std::string& l) { return l.find("<<< UEShaderCache END")   != std::string::npos; }
+// Adds, updates or (with an empty list) removes our settings in one Engine.ini.
+bool ApplyEngineIni(const std::wstring& iniPath, const std::vector<KV>& cvars, const std::string& comment) {
+    const std::wstring keysPath = iniPath + L".usc.keys";
+    const std::wstring bakPath  = iniPath + L".usc.bak";
 
-static std::string Trim(const std::string& s) {
-    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
-    return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+    std::vector<uint8_t> raw;
+    std::string original;
+    if (FileExists(iniPath)) {
+        if (!ReadFileAll(iniPath, raw)) {
+            LOGI("UE: cannot read %s (err %lu) - leaving it untouched", Narrow(iniPath).c_str(), GetLastError());
+            return false;
+        }
+        original.assign(raw.begin(), raw.end());
+    }
+    std::vector<uint8_t> keysRaw;
+    std::string keys;
+    if (ReadFileAll(keysPath, keysRaw)) keys.assign(keysRaw.begin(), keysRaw.end());
+
+    ini::Result r = ini::Merge(original, cvars, ini::ParseKeys(keys), comment);
+    if (!r.ok) { LOGI("UE: unsupported text encoding in %s - leaving it untouched", Narrow(iniPath).c_str()); return false; }
+    for (const auto& k : r.keptUser) LOGV("UE: keeping your own value for %s", k.c_str());
+    if (!r.keptUser.empty()) LOGI("UE: %zu CVars already set by you were left as they are", r.keptUser.size());
+
+    if (r.changed) {
+        if (GetConfig().ueBackupIni && !original.empty() && !FileExists(bakPath) &&
+            original.find("UEShaderCache BEGIN") == std::string::npos)
+            WriteFileAtomic(bakPath, original.data(), original.size());
+
+        // A read-only Engine.ini is usually deliberate: lift the flag, write, put it back.
+        DWORD attrs = GetFileAttributesW(iniPath.c_str());
+        bool readOnly = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY);
+        if (readOnly) SetFileAttributesW(iniPath.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+        bool ok = WriteFileAtomic(iniPath, r.bytes.data(), r.bytes.size());
+        DWORD err = GetLastError();
+        if (readOnly) SetFileAttributesW(iniPath.c_str(), attrs);
+        if (!ok) { LOGI("UE: failed to write %s (err %lu)", Narrow(iniPath).c_str(), err); return false; }
+        LOGI("UE: %s %s (%zu CVars)", cvars.empty() ? "removed our settings from" : "wrote", Narrow(iniPath).c_str(), r.injected.size());
+    } else if (!cvars.empty()) {
+        LOGI("UE: Engine.ini already up to date (%s)", Narrow(iniPath).c_str());
+    }
+
+    if (r.injected.empty()) {
+        DeleteFileW(keysPath.c_str());
+    } else {
+        std::string now = ini::SerializeKeys(r.injected);
+        if (now != keys) WriteFileAtomic(keysPath, now.data(), now.size());
+    }
+    return true;
+}
+
+void RemoveCVars() {
+    const UEInfo& ue = DetectUnreal();
+    if (!ue.isUnreal || ue.savedConfigRoot.empty()) return;
+    for (const wchar_t* platform : { L"Windows", L"WindowsNoEditor", L"WinGDK" }) {
+        std::wstring ini = ue.savedConfigRoot + platform + L"\\Engine.ini";
+        if (FileExists(ini)) ApplyEngineIni(ini, {}, "");
+    }
 }
 
 bool InjectCVars() {
     const Config& c = GetConfig();
     const UEInfo& ue = DetectUnreal();
-    if (!c.ueInjectCVars) return false;
+    if (!c.ueInjectCVars) { RemoveCVars(); return false; }
     if (!ue.isUnreal) { LOGI("UE: game not recognised as Unreal Engine - CVar injection skipped"); return false; }
     if (ue.savedConfigDir.empty()) return false;
 
     std::vector<KV> cvars = BuildCVars(ue);
-    if (cvars.empty()) return false;
+    if (cvars.empty()) { RemoveCVars(); return false; }
 
     EnsureDir(ue.savedConfigDir);
-    std::wstring iniPath = ue.savedConfigDir + L"\\Engine.ini";
-
-    std::vector<uint8_t> raw;
-    std::string original;
-    if (ReadFileAll(iniPath, raw)) original.assign(raw.begin(), raw.end());
-
-    // Split lines, strip previous UEShaderCache block and any duplicate keys we are about to set
-    // (only within [SystemSettings] / [ConsoleVariables] sections - UE reads both at startup).
-    std::vector<std::string> lines;
-    {
-        std::istringstream ss(original);
-        std::string l;
-        while (std::getline(ss, l)) { if (!l.empty() && l.back() == '\r') l.pop_back(); lines.push_back(l); }
-    }
-    std::vector<std::string> kept;
-    bool inBlock = false, inTargetSection = false;
-    for (auto& l : lines) {
-        if (IsMarkerBegin(l)) { inBlock = true; continue; }
-        if (IsMarkerEnd(l))   { inBlock = false; continue; }
-        if (inBlock) continue;
-        std::string t = Trim(l);
-        if (!t.empty() && t[0] == '[') {
-            inTargetSection = (t == "[SystemSettings]" || t == "[ConsoleVariables]");
-            kept.push_back(l);
-            continue;
-        }
-        if (inTargetSection) {
-            size_t eq = t.find('=');
-            if (eq != std::string::npos) {
-                std::string key = Trim(t.substr(0, eq));
-                bool dup = false;
-                for (auto& kv : cvars) if (_stricmp(kv.key.c_str(), key.c_str()) == 0) { dup = true; break; }
-                if (dup) continue;
-            }
-        }
-        kept.push_back(l);
-    }
-    // Drop trailing blank lines / now-empty sections are harmless for UE.
-    while (!kept.empty() && Trim(kept.back()).empty()) kept.pop_back();
-
-    std::string out;
-    for (auto& l : kept) { out += l; out += "\r\n"; }
-    if (!out.empty()) out += "\r\n";
-    out += kBegin; out += "\r\n";
-    out += "; Detected Unreal Engine "; out += std::to_string(ue.majorVersion); out += "."; out += std::to_string(ue.minorVersion);
-    out += " - project '"; out += Narrow(ue.projectName); out += "'\r\n";
-    out += "[SystemSettings]\r\n";
-    for (auto& kv : cvars) { out += kv.key; out += "="; out += kv.value; out += "\r\n"; }
-    out += kEnd; out += "\r\n";
-
-    if (out == original) { LOGI("UE: Engine.ini already up to date (%s)", Narrow(iniPath).c_str()); return true; }
-
-    if (c.ueBackupIni && !original.empty() && !FileExists(iniPath + L".usc.bak")) {
-        WriteFileAtomic(iniPath + L".usc.bak", original.data(), original.size());
-    }
-    // UE sometimes marks the ini read-only; clear that.
-    SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_NORMAL);
-    if (!WriteFileAtomic(iniPath, out.data(), out.size())) {
-        LOGI("UE: failed to write %s (err %lu)", Narrow(iniPath).c_str(), GetLastError());
-        return false;
-    }
-    LOGI("UE: wrote %zu CVars to %s (UE %d.%d, project '%s')", cvars.size(), Narrow(iniPath).c_str(),
-         ue.majorVersion, ue.minorVersion, Narrow(ue.projectName).c_str());
-    return true;
+    std::string comment = "Detected Unreal Engine " + std::to_string(ue.majorVersion) + "." +
+                          std::to_string(ue.minorVersion) + " - project '" + Narrow(ue.projectName) + "'";
+    return ApplyEngineIni(ue.savedConfigDir + L"\\Engine.ini", cvars, comment);
 }
 
 } // namespace usc::ue

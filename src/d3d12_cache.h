@@ -17,6 +17,7 @@ struct Stats {
     long loaded  = 0;     // PSOs served from the persistent library (cache hit)
     long stored  = 0;     // PSOs newly stored into the library
     long skipped = 0;     // PSOs we could not hash (unknown stream subobject etc.)
+    double compileMs = 0; // time the driver spent on misses
 };
 Stats GetStats();
 
