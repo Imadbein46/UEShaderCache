@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
+# MSVC: one static C runtime for every target, MinHook included, so players need no
+# redistributable. Mixing it with the default DLL runtime fails to link on Win32.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 if(NOT WIN32)
     message(FATAL_ERROR "This plugin targets Windows. Use -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake (or i686) to cross compile.")
 endif()
@@ -72,7 +76,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(UEShaderCache PRIVATE -Wl,--kill-at)
 elseif(MSVC)
     target_compile_options(UEShaderCache PRIVATE /W4 /EHs-c- /GR-)
-    set_property(TARGET UEShaderCache PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
 install(TARGETS UEShaderCache RUNTIME DESTINATION . LIBRARY DESTINATION .)
