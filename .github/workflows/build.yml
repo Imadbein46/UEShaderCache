@@ -4,6 +4,7 @@ jobs:
   msvc:
     runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix: { arch: [x64, Win32] }
     steps:
       - uses: actions/checkout@v4
