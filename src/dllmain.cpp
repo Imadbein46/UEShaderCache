@@ -44,8 +44,8 @@ static HMODULE WINAPI Hook_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags
 // ------------------------------------------------------------------ D3D11 driver cache hints
 static void ApplyD3D11DriverCacheHints() {
     if (!GetConfig().d3d11HintDriverCache) return;
-    // NVIDIA: the driver honours a per-process shader cache size cap through the environment
-    // (used by e.g. DXVK / Special K). 0xFFFFFFFF = unlimited. Harmless on other vendors.
+    // NVIDIA documents these variables for OpenGL. No effect on D3D11 is documented, so treat
+    // them as a best-effort hint. 0xFFFFFFFF = unlimited. Harmless on other vendors.
     SetEnvironmentVariableW(L"__GL_SHADER_DISK_CACHE", L"1");
     SetEnvironmentVariableW(L"__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", L"1");
     SetEnvironmentVariableW(L"__GL_SHADER_DISK_CACHE_SIZE", L"4294967295");
@@ -62,8 +62,10 @@ static void Startup() {
 
     LoadConfig(g_self);
     LogOpen(g_self);
-    LOGI("UEShaderCache %s starting (pid %lu, exe '%s')", USC_VERSION, GetCurrentProcessId(), Narrow(GetExeName()).c_str());
-    if (!GetConfig().enabled) { LOGI("Disabled via ini"); return; }
+    wchar_t exe[MAX_PATH * 2] = {};
+    GetModuleFileNameW(nullptr, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+    LOGI("UEShaderCache %s starting (%d-bit, %s)", USC_VERSION, (int)sizeof(void*) * 8, Narrow(exe).c_str());
+    if (!GetConfig().enabled) { LOGI("Disabled via ini"); usc::ue::RemoveCVars(); return; }
 
     const UEInfo& ue = DetectUnreal();
     if (ue.isUnreal)
@@ -73,6 +75,11 @@ static void Startup() {
         LOGI("Not an Unreal Engine layout - running in generic D3D12 PSO-cache mode");
 
     usc::ue::InjectCVars();
+
+    // Our hooks and saver thread run inside this module, so it must never be unloaded.
+    HMODULE pinned = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                       reinterpret_cast<LPCWSTR>(&g_started), &pinned);
 
     if (MH_Initialize() != MH_OK) { LOGI("MinHook init failed - hooks disabled"); return; }
 
@@ -94,7 +101,7 @@ static void Startup() {
 // we also start from DllMain so nothing is missed if the loader is an older build.
 extern "C" __declspec(dllexport) void InitializeASI() { Startup(); }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     switch (reason) {
     case DLL_PROCESS_ATTACH:
         g_self = hModule;
@@ -102,8 +109,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         Startup();
         break;
     case DLL_PROCESS_DETACH:
+        // reserved != null: the process is exiting and other threads are already gone.
+        // Normally the exit hooks have saved by now; this is the fallback.
+        if (reserved) usc::SetTerminating();
         usc::d3d12::SaveAll("detach");
-        LogClose();
+        if (!reserved) LogClose();
         break;
     }
     return TRUE;
