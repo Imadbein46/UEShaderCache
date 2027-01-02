@@ -3,6 +3,7 @@
 #include <shlobj.h>
 #include <cstdarg>
 #include <algorithm>
+#include <iterator>
 #include <mutex>
 
 namespace usc {
@@ -11,16 +12,27 @@ namespace usc {
 static Config g_cfg;
 Config& GetConfig() { return g_cfg; }
 
-static bool IniBool(const wchar_t* sec, const wchar_t* key, bool def, const std::wstring& ini) {
-    return GetPrivateProfileIntW(sec, key, def ? 1 : 0, ini.c_str()) != 0;
-}
-static int IniInt(const wchar_t* sec, const wchar_t* key, int def, const std::wstring& ini) {
-    return (int)GetPrivateProfileIntW(sec, key, def, ini.c_str());
-}
+// GetPrivateProfileString keeps trailing "; comments", so cut them off here.
 static std::wstring IniStr(const wchar_t* sec, const wchar_t* key, const wchar_t* def, const std::wstring& ini) {
     wchar_t buf[MAX_PATH * 2] = {};
     GetPrivateProfileStringW(sec, key, def, buf, (DWORD)std::size(buf), ini.c_str());
-    return buf;
+    std::wstring v = buf;
+    for (size_t i = 0; i < v.size(); i++)
+        if (v[i] == L';' && (i == 0 || v[i - 1] == L' ' || v[i - 1] == L'\t')) { v.resize(i); break; }
+    while (!v.empty() && (v.back() == L' ' || v.back() == L'\t')) v.pop_back();
+    return v;
+}
+static int IniInt(const wchar_t* sec, const wchar_t* key, int def, const std::wstring& ini) {
+    std::wstring v = IniStr(sec, key, L"", ini);
+    wchar_t* end = nullptr;
+    long n = wcstol(v.c_str(), &end, 10);
+    return end == v.c_str() ? def : (int)n;
+}
+static bool IniBool(const wchar_t* sec, const wchar_t* key, bool def, const std::wstring& ini) {
+    std::wstring v = IniStr(sec, key, L"", ini);
+    for (const wchar_t* w : { L"true", L"yes", L"on" })  if (_wcsicmp(v.c_str(), w) == 0) return true;
+    for (const wchar_t* w : { L"false", L"no", L"off" }) if (_wcsicmp(v.c_str(), w) == 0) return false;
+    return IniInt(sec, key, def ? 1 : 0, ini) != 0;
 }
 
 void LoadConfig(HMODULE self) {
@@ -43,6 +55,10 @@ void LoadConfig(HMODULE self) {
     c.d3d12SaveOnExit      = IniBool(L"D3D12", L"SaveOnExit", true, ini);
     c.d3d12SaveIntervalSec = IniInt (L"D3D12", L"SaveIntervalSeconds", 60, ini);
     c.d3d12MaxCacheMB      = IniInt (L"D3D12", L"MaxCacheMB", 512, ini);
+    // The library is held in memory (twice while saving), so 32-bit games get a lower ceiling.
+    const int cacheCeiling = sizeof(void*) == 4 ? 256 : 2047;
+    c.d3d12MaxCacheMB      = std::min(std::max(c.d3d12MaxCacheMB, 16), cacheCeiling);
+    c.d3d12SaveIntervalSec = std::min(std::max(c.d3d12SaveIntervalSec, 0), 86400);
 
     c.d3d11HintDriverCache = IniBool(L"D3D11", L"HintDriverCache", true, ini);
 
@@ -54,9 +70,11 @@ void LoadConfig(HMODULE self) {
     c.ueStreamingTweaks    = IniBool(L"Unreal", L"StreamingTweaks", true, ini);
     c.ueDisablePSOPrecacheStall = IniBool(L"Unreal", L"UE5PSOPrecache", true, ini);
     c.ueBackupIni          = IniBool(L"Unreal", L"BackupIni", true, ini);
+    c.ueTexturePoolMB      = std::max(IniInt(L"Unreal", L"TexturePoolMB", -1, ini), -1);
 
     c.dstorageTune         = IniBool(L"DirectStorage", L"Tune", true, ini);
     c.dstorageStagingMB    = IniInt (L"DirectStorage", L"StagingBufferMB", 256, ini);
+    c.dstorageStagingMB    = std::min(std::max(c.dstorageStagingMB, 32), 1024);
     c.dstorageDisableGPUDecompression = IniBool(L"DirectStorage", L"DisableGPUDecompression", false, ini);
 
     // Write defaults back if the ini doesn't exist yet so users can discover options.
@@ -94,8 +112,10 @@ void LoadConfig(HMODULE self) {
             "AsyncCompile=1\r\n"
             "; Reduce garbage-collection hitching\r\n"
             "GCTweaks=1\r\n"
-            "; Async loading time limits + unlimited texture pool (disable on GPUs with <6 GB VRAM)\r\n"
+            "; Async loading time limits\r\n"
             "StreamingTweaks=1\r\n"
+            "; Texture pool in MB: empty = leave the game's value, 0 = unlimited (needs plenty of VRAM)\r\n"
+            "TexturePoolMB=\r\n"
             "; UE5.1+ PSO precaching tweaks (skip draw instead of stalling when a PSO is not ready)\r\n"
             "UE5PSOPrecache=1\r\n"
             "; Keep a .bak of the original Engine.ini\r\n"
@@ -112,31 +132,44 @@ void LoadConfig(HMODULE self) {
 }
 
 // ---------------------------------------------------------------- Logging
-static FILE*      g_log = nullptr;
+static HANDLE     g_log = INVALID_HANDLE_VALUE;
 static std::mutex g_logMx;
+static volatile bool g_terminating = false;
+
+void SetTerminating() { g_terminating = true; }
+bool IsTerminating()  { return g_terminating; }
 
 void LogOpen(HMODULE self) {
     if (g_cfg.logLevel <= 0) return;
     std::wstring p = GetModuleDir(self) + L"\\UEShaderCache.log";
-    g_log = _wfopen(p.c_str(), L"w");
+    // Appended, not overwritten: a launcher or helper process must not wipe the game's log.
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a) && a.nFileSizeLow > 256 * 1024)
+        DeleteFileW(p.c_str());
+    g_log = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
 void Log(int level, const char* fmt, ...) {
     if (level > g_cfg.logLevel) return;
-    std::lock_guard<std::mutex> lk(g_logMx);
+    std::unique_lock<std::mutex> lk(g_logMx, std::defer_lock);
+    if (!g_terminating) lk.lock();
+    else if (!lk.try_lock()) return;
     char buf[2048];
     va_list ap; va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     SYSTEMTIME st; GetLocalTime(&st);
     char line[2200];
-    snprintf(line, sizeof(line), "[%02u:%02u:%02u.%03u] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
-    if (g_log) { fputs(line, g_log); fflush(g_log); }
+    snprintf(line, sizeof(line), "[%02u:%02u:%02u.%03u %lu] %s\r\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+             GetCurrentProcessId(), buf);
+    DWORD written = 0;
+    if (g_log != INVALID_HANDLE_VALUE) WriteFile(g_log, line, (DWORD)strlen(line), &written, nullptr);
     OutputDebugStringA(line);
 }
 
 void LogClose() {
-    if (g_log) { fclose(g_log); g_log = nullptr; }
+    if (g_log != INVALID_HANDLE_VALUE) { CloseHandle(g_log); g_log = INVALID_HANDLE_VALUE; }
 }
 
 // ---------------------------------------------------------------- Paths
@@ -171,6 +204,20 @@ bool EnsureDir(const std::wstring& dir) {
 
 bool FileExists(const std::wstring& p) {
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::wstring ProgramOf(const wchar_t* applicationName, const wchar_t* commandLine) {
+    if (applicationName && *applicationName) return applicationName;
+    std::wstring s = commandLine ? commandLine : L"";
+    if (!s.empty() && s[0] == L'"') {
+        size_t end = s.find(L'"', 1);
+        return s.substr(1, end == std::wstring::npos ? end : end - 1);
+    }
+    // Unquoted paths may contain spaces, so prefer to cut after ".exe".
+    for (size_t i = 0; i + 4 <= s.size(); i++)
+        if (_wcsnicmp(s.c_str() + i, L".exe", 4) == 0 && (i + 4 == s.size() || s[i + 4] == L' '))
+            return s.substr(0, i + 4);
+    return s.substr(0, s.find(L' '));
 }
 
 std::string Narrow(const std::wstring& s) {
@@ -236,30 +283,46 @@ static std::wstring LeafName(const std::wstring& p) {
     return i == std::wstring::npos ? p : p.substr(i + 1);
 }
 
-// Read version from the exe's VERSIONINFO (UE fills "FileVersion" with e.g. 4.27.2.0 / 5.3.2.0)
-static void ReadUEVersionFromExe(UEInfo& info) {
-    wchar_t path[MAX_PATH * 2] = {};
-    GetModuleFileNameW(nullptr, path, (DWORD)std::size(path));
+bool ParseEngineVersion(const wchar_t* text, int& major, int& minor) {
+    const wchar_t* p = text ? wcsstr(text, L"++UE") : nullptr;
+    if (!p || (p[4] != L'4' && p[4] != L'5')) return false;
+    major = p[4] - L'0';
+    minor = 0;
+    const wchar_t* r = wcsstr(p, L"Release-");
+    if (r && r[8] == p[4] && r[9] == L'.') minor = (int)wcstol(r + 10, nullptr, 10);
+    return true;
+}
+
+// UE stamps shipping exes with "++UEx+Release-x.y" (authoritative). The numeric
+// FileVersion is often the game's own version, so it only counts as a guess.
+static void ReadUEVersion(const std::wstring& exe, UEInfo& info, bool& authoritative) {
     DWORD dummy = 0;
-    DWORD sz = GetFileVersionInfoSizeW(path, &dummy);
+    DWORD sz = GetFileVersionInfoSizeW(exe.c_str(), &dummy);
     if (!sz) return;
     std::vector<uint8_t> buf(sz);
-    if (!GetFileVersionInfoW(path, 0, sz, buf.data())) return;
-    VS_FIXEDFILEINFO* ffi = nullptr; UINT len = 0;
+    if (!GetFileVersionInfoW(exe.c_str(), 0, sz, buf.data())) return;
+
+    struct LangCp { WORD lang, cp; };
+    LangCp* tr = nullptr; UINT len = 0;
+    if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", (LPVOID*)&tr, &len) && tr && len >= sizeof(LangCp)) {
+        wchar_t key[64];
+        swprintf(key, 64, L"\\StringFileInfo\\%04x%04x\\ProductVersion", tr->lang, tr->cp);
+        wchar_t* value = nullptr; UINT n = 0;
+        if (VerQueryValueW(buf.data(), key, (LPVOID*)&value, &n) && n &&
+            ParseEngineVersion(value, info.majorVersion, info.minorVersion)) { authoritative = true; return; }
+    }
+    VS_FIXEDFILEINFO* ffi = nullptr;
     if (VerQueryValueW(buf.data(), L"\\", (LPVOID*)&ffi, &len) && ffi) {
         int maj = HIWORD(ffi->dwFileVersionMS), min = LOWORD(ffi->dwFileVersionMS);
         if (maj == 4 || maj == 5) { info.majorVersion = maj; info.minorVersion = min; }
     }
 }
 
-const UEInfo& DetectUnreal() {
-    static UEInfo info;
-    static bool done = false;
-    if (done) return info;
-    done = true;
-
-    std::wstring exeDir = GetExeDir();
-    std::wstring exeName = GetExeName();
+UEInfo DetectUnrealAt(const std::wstring& exePath, const std::wstring& localAppData) {
+    UEInfo info;
+    std::wstring exeDir = ParentDir(exePath);
+    std::wstring exeName = LeafName(exePath);
+    if (size_t dot = exeName.find_last_of(L'.'); dot != std::wstring::npos) exeName.resize(dot);
 
     // Layout A (shipping): <Root>\<Project>\Binaries\Win64\<Project>-Win64-Shipping.exe
     // Layout B (launcher): <Root>\<Project>.exe  (tiny bootstrap exe next to Engine\ and <Project>\)
@@ -276,6 +339,10 @@ const UEInfo& DetectUnreal() {
     if (!info.isUnreal && DirExists(exeDir + L"\\Engine") ) {
         // bootstrap exe layout
         info.isUnreal = true;
+        // Only an exe-derived name carries a build suffix; folder names such as
+        // "Sky-Winter" must stay whole.
+        for (const wchar_t* suffix : { L"-Win64-", L"-Win32-", L"-WinGDK-" })
+            if (size_t d = exeName.find(suffix); d != std::wstring::npos) exeName.resize(d);
         info.projectName = exeName;
         info.projectRoot = exeDir + L"\\" + exeName;
         if (!DirExists(info.projectRoot)) {
@@ -295,13 +362,8 @@ const UEInfo& DetectUnreal() {
             }
         }
     }
-    // Strip "-Win64-Shipping" style suffix from project name derived from exe.
-    if (info.isUnreal) {
-        size_t d = info.projectName.find(L"-Win");
-        if (d != std::wstring::npos) info.projectName = info.projectName.substr(0, d);
-    }
-
-    ReadUEVersionFromExe(info);
+    bool authoritative = false;
+    ReadUEVersion(exePath, info, authoritative);
     // Heuristics when version info is missing
     if (info.isUnreal && info.majorVersion == 0) {
         std::wstring root = ParentDir(info.projectRoot);
@@ -313,16 +375,34 @@ const UEInfo& DetectUnreal() {
             info.majorVersion = 4;
     }
 
-    if (info.isUnreal) {
-        wchar_t local[MAX_PATH] = {};
-        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local))) {
-            std::wstring base = std::wstring(local) + L"\\" + info.projectName + L"\\Saved\\Config\\";
-            // UE5 uses "Windows", UE4 used "WindowsNoEditor". Prefer whichever exists; else by version.
-            if (DirExists(base + L"Windows"))              info.savedConfigDir = base + L"Windows";
-            else if (DirExists(base + L"WindowsNoEditor")) info.savedConfigDir = base + L"WindowsNoEditor";
-            else info.savedConfigDir = base + (info.majorVersion >= 5 ? L"Windows" : L"WindowsNoEditor");
+    if (info.isUnreal && !localAppData.empty()) {
+        info.savedConfigRoot = localAppData + L"\\" + info.projectName + L"\\Saved\\Config\\";
+        const std::wstring ue5 = info.savedConfigRoot + L"Windows", ue4 = info.savedConfigRoot + L"WindowsNoEditor";
+        if (LeafName(exeDir) == L"WinGDK") {
+            info.savedConfigDir = info.savedConfigRoot + L"WinGDK";
+        } else {
+            bool use5 = info.majorVersion >= 5;
+            if (!authoritative) {
+                // What the game itself has saved beats a guess (IoStore exists in UE4 too).
+                bool saved5 = FileExists(ue5 + L"\\GameUserSettings.ini"), saved4 = FileExists(ue4 + L"\\GameUserSettings.ini");
+                if (saved5 != saved4)                      use5 = saved5;
+                else if (DirExists(ue5) != DirExists(ue4)) use5 = DirExists(ue5);
+                if (use5 != (info.majorVersion >= 5)) { info.majorVersion = use5 ? 5 : 4; info.minorVersion = 0; }
+            }
+            info.savedConfigDir = use5 ? ue5 : ue4;
         }
     }
+    return info;
+}
+
+const UEInfo& DetectUnreal() {
+    static const UEInfo info = [] {
+        wchar_t exe[MAX_PATH * 2] = {};
+        GetModuleFileNameW(nullptr, exe, (DWORD)std::size(exe));
+        wchar_t local[MAX_PATH] = {};
+        if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, local))) local[0] = 0;
+        return DetectUnrealAt(exe, local);
+    }();
     return info;
 }
 
