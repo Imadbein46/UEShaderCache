@@ -12,19 +12,21 @@
 //    compiling it (tens/hundreds of ms) -> no hitch.
 //  * On a MISS we call the original Create* and Store the result in the library.
 //  * The library is serialised to <CacheDir>\<exe>_d3d12_<vendor>_<device>.pipelinelib on a
-//    timer, on ExitProcess/TerminateProcess and when the plugin detaches.
+//    timer (preferably while no PSOs are being created), on ExitProcess/TerminateProcess
+//    and when the plugin detaches.
 //
 // The D3D12 runtime validates the stored description against the requested one, and it also
 // validates driver/adapter version, so a stale or colliding entry simply results in a miss.
 
 #include "d3d12_cache.h"
+#include "pso_hash.h"
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <MinHook.h>
-#include <unordered_map>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <iterator>
 #include <atomic>
 #include <memory>
 #include <chrono>
@@ -65,15 +67,23 @@ static PFN_CreatePSO           g_origCreateStream   = nullptr;
 static PFN_CreateRootSig       g_origCreateRootSig  = nullptr;
 static PFN_ExitProcess_t       g_origExitProcess    = nullptr;
 static PFN_TerminateProcess_t  g_origTerminateProcess = nullptr;
+static decltype(&CreateProcessW) g_origCreateProcessW = nullptr;
+static decltype(&CreateProcessA) g_origCreateProcessA = nullptr;
+
+// For the log: why a process may end with nothing cached.
+static std::atomic<bool> g_deviceSeen{false};
+static std::atomic<bool> g_exitReported{false};
+static uint64_t          g_startMs = 0;
 
 static std::atomic<bool> g_vtableHooked{false};
 static std::mutex        g_installMx;
-static Stats             g_stats;
-static std::mutex        g_statsMx;
 
-// Root signature pointer -> hash of its serialized blob (for PSO hashing).
-static std::mutex g_rsMx;
-static std::unordered_map<void*, uint64_t> g_rootSigHashes;
+static std::atomic<long>      g_created{0}, g_loaded{0}, g_stored{0}, g_skipped{0};
+static std::atomic<long long> g_compileUs{0};
+static std::atomic<uint64_t>  g_lastPsoMs{0};   // lets the saver pick a quiet moment
+
+// The runtime does not allow two threads to load the same PSO at once.
+static std::mutex g_loadMx[64];
 
 // Re-entrancy guard: LoadGraphicsPipeline etc. must never recurse into our hooks.
 static thread_local int t_reentry = 0;
@@ -86,18 +96,21 @@ struct Library {
     std::vector<uint8_t>    blob;                // backing memory for CreatePipelineLibrary
     std::wstring            path;
     std::shared_timed_mutex rw;                  // shared: Load/Store, exclusive: Serialize
+    std::timed_mutex        saveMx;              // one serialise + write at a time
     std::atomic<bool>       dirty{false};
     std::atomic<long>       storedSinceSave{0};
     bool                    unsupported = false;
 };
 static std::mutex g_libsMx;
+static std::mutex g_createMx;   // only one thread reads the library file
 static std::map<uint64_t, std::shared_ptr<Library>> g_libs;   // key = adapter LUID
 
 static uint64_t LuidKey(const LUID& l) { return ((uint64_t)(uint32_t)l.HighPart << 32) | (uint32_t)l.LowPart; }
 
-static std::wstring AdapterCachePath(ID3D12Device* dev, const LUID& luid) {
+static std::wstring AdapterCachePath(const LUID& luid, std::wstring& legacyPath) {
     UINT vendor = 0, devId = 0, sub = 0, rev = 0;
-    HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!dxgi) dxgi = LoadLibraryW(L"dxgi.dll");
     if (dxgi) {
         auto pCreate = (HRESULT (WINAPI*)(REFIID, void**))GetProcAddress(dxgi, "CreateDXGIFactory1");
         IDXGIFactory4* f = nullptr;
@@ -114,20 +127,34 @@ static std::wstring AdapterCachePath(ID3D12Device* dev, const LUID& luid) {
             f->Release();
         }
     }
-    (void)dev;
-    wchar_t name[256];
-    swprintf(name, 256, L"\\%s_d3d12_%04X_%04X_%08X_%02X.pipelinelib", GetExeName().c_str(), vendor, devId, sub, rev);
-    return GetConfig().cacheDir + name;
+    wchar_t suffix[64];
+    swprintf(suffix, 64, L"_d3d12_%04X_%04X_%08X_%02X.pipelinelib", vendor, devId, sub, rev);
+    const std::wstring base = GetConfig().cacheDir + L"\\", exe = GetExeName();
+    // 1.0 MinGW builds formatted the name with "%s" and kept only its first letter.
+    legacyPath = base + exe.substr(0, 1) + suffix;
+    return base + exe + suffix;
+}
+
+static uint64_t FileSizeOf(const std::wstring& p) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a)) return 0;
+    return ((uint64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow;
 }
 
 static std::shared_ptr<Library> GetLibrary(ID3D12Device* dev) {
     LUID luid = dev->GetAdapterLuid();
     uint64_t key = LuidKey(luid);
-    {
+    std::shared_ptr<Library> found;
+    auto lookUp = [&] {
         std::lock_guard<std::mutex> lk(g_libsMx);
         auto it = g_libs.find(key);
-        if (it != g_libs.end()) return it->second->unsupported ? nullptr : it->second;
-    }
+        if (it == g_libs.end()) return false;
+        if (!it->second->unsupported) found = it->second;
+        return true;
+    };
+    if (lookUp()) return found;
+    std::lock_guard<std::mutex> creating(g_createMx);
+    if (lookUp()) return found;
 
     auto L = std::make_shared<Library>();
     // Check feature support first
@@ -140,27 +167,31 @@ static std::shared_ptr<Library> GetLibrary(ID3D12Device* dev) {
         LOGI("D3D12: ID3D12Device1 unavailable; PSO caching disabled");
         L->unsupported = true;
     } else {
+        if (sc.SupportFlags & D3D12_SHADER_CACHE_SUPPORT_AUTOMATIC_DISK_CACHE)
+            LOGI("D3D12: this driver also has an automatic shader disk cache; our library is the backup if it is cleared");
+        else
+            LOGI("D3D12: no automatic shader disk cache reported; our library is what persists PSOs");
         EnsureDir(GetConfig().cacheDir);
-        L->path = AdapterCachePath(dev, luid);
+        std::wstring legacy;
+        L->path = AdapterCachePath(luid, legacy);
+        const std::wstring from = !FileExists(L->path) && FileExists(legacy) ? legacy : L->path;
 
         HRESULT hr = E_FAIL;
-        if (ReadFileAll(L->path, L->blob) && !L->blob.empty()) {
-            size_t maxBytes = (size_t)GetConfig().d3d12MaxCacheMB << 20;
-            if (L->blob.size() > maxBytes) {
-                LOGI("D3D12: cache file %zu MB exceeds MaxCacheMB=%d, rebuilding", L->blob.size() >> 20, GetConfig().d3d12MaxCacheMB);
+        const uint64_t onDisk = FileSizeOf(from);
+        if (onDisk > ((uint64_t)GetConfig().d3d12MaxCacheMB << 20)) {
+            LOGI("D3D12: cache file %llu MB exceeds MaxCacheMB=%d, rebuilding", (unsigned long long)(onDisk >> 20), GetConfig().d3d12MaxCacheMB);
+        } else if (onDisk && ReadFileAll(from, L->blob) && !L->blob.empty()) {
+            hr = L->device->CreatePipelineLibrary(L->blob.data(), L->blob.size(), __uuidof(ID3D12PipelineLibrary), (void**)&L->lib);
+            if (FAILED(hr)) {
+                const char* why = hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH ? "driver version changed" :
+                                  hr == D3D12_ERROR_ADAPTER_NOT_FOUND ? "adapter changed" :
+                                  hr == E_INVALIDARG ? "blob corrupt" : "unknown";
+                LOGI("D3D12: existing pipeline library rejected (0x%08X: %s) - rebuilding", (unsigned)hr, why);
+                L->lib = nullptr;
                 L->blob.clear();
             } else {
-                hr = L->device->CreatePipelineLibrary(L->blob.data(), L->blob.size(), __uuidof(ID3D12PipelineLibrary), (void**)&L->lib);
-                if (FAILED(hr)) {
-                    const char* why = hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH ? "driver version changed" :
-                                      hr == D3D12_ERROR_ADAPTER_NOT_FOUND ? "adapter changed" :
-                                      hr == E_INVALIDARG ? "blob corrupt" : "unknown";
-                    LOGI("D3D12: existing pipeline library rejected (0x%08X: %s) - rebuilding", (unsigned)hr, why);
-                    L->lib = nullptr;
-                    L->blob.clear();
-                } else {
-                    LOGI("D3D12: loaded pipeline library %s (%zu KB)", Narrow(L->path).c_str(), L->blob.size() >> 10);
-                }
+                LOGI("D3D12: loaded pipeline library %s (%zu KB)", Narrow(from).c_str(), L->blob.size() >> 10);
+                if (from != L->path) L->dirty = true; // write it back under the full name
             }
         }
         if (!L->lib) {
@@ -177,21 +208,20 @@ static std::shared_ptr<Library> GetLibrary(ID3D12Device* dev) {
     }
 
     std::lock_guard<std::mutex> lk(g_libsMx);
-    auto it = g_libs.find(key);
-    if (it != g_libs.end()) { // raced
-        if (L->lib) L->lib->Release();
-        if (L->device) L->device->Release();
-        return it->second->unsupported ? nullptr : it->second;
-    }
     g_libs[key] = L;
     return L->unsupported ? nullptr : L;
 }
 
 static void SaveLibrary(Library& L, const char* reason) {
-    if (!L.lib || !L.dirty.exchange(false)) return;
-    // Timed: during ExitProcess another thread may be frozen mid-Store; never deadlock the exit path.
+    if (!L.lib) return;
+    // Timed, never forever: during exit another thread may be frozen mid-Store.
+    const auto wait = std::chrono::seconds(IsTerminating() ? 0 : 10);
+    // Waiting here lets an exit finish a periodic save instead of killing it halfway.
+    std::unique_lock<std::timed_mutex> saving(L.saveMx, std::defer_lock);
+    if (!saving.try_lock_for(wait)) { LOGI("D3D12: save skipped, another save is stuck [%s]", reason); return; }
+    if (!L.dirty.exchange(false)) return;
     std::unique_lock<std::shared_timed_mutex> lk(L.rw, std::defer_lock);
-    if (!lk.try_lock_for(std::chrono::seconds(5))) { LOGI("D3D12: save skipped, library busy [%s]", reason); L.dirty = true; return; }
+    if (!lk.try_lock_for(wait)) { LOGI("D3D12: save skipped, library busy [%s]", reason); L.dirty = true; return; }
     SIZE_T size = L.lib->GetSerializedSize();
     if (!size) return;
     std::vector<uint8_t> out(size);
@@ -210,150 +240,25 @@ static void SaveLibrary(Library& L, const char* reason) {
 void SaveAll(const char* reason) {
     std::vector<std::shared_ptr<Library>> libs;
     {
-        std::lock_guard<std::mutex> lk(g_libsMx);
+        std::unique_lock<std::mutex> lk(g_libsMx, std::defer_lock);
+        if (!IsTerminating()) lk.lock();
+        else if (!lk.try_lock()) return;
         for (auto& kv : g_libs) libs.push_back(kv.second);
     }
     for (auto& L : libs) SaveLibrary(*L, reason);
 }
 
-Stats GetStats() { std::lock_guard<std::mutex> lk(g_statsMx); return g_stats; }
-static void Bump(long Stats::*m) { std::lock_guard<std::mutex> lk(g_statsMx); (g_stats.*m)++; }
-
-// ------------------------------------------------------------------ hashing helpers
-struct Hasher {
-    uint64_t h = 1469598103934665603ULL;
-    void bytes(const void* p, size_t n) { if (p && n) h = FNV1a64(p, n, h); }
-    template <class T> void pod(const T& v) { bytes(&v, sizeof(T)); }
-    void u32(uint32_t v) { pod(v); }
-    void bytecode(const D3D12_SHADER_BYTECODE& bc) {
-        u32((uint32_t)bc.BytecodeLength);
-        if (bc.pShaderBytecode && bc.BytecodeLength) bytes(bc.pShaderBytecode, bc.BytecodeLength);
-    }
-    void rootSig(ID3D12RootSignature* rs) {
-        uint64_t v = 0;
-        if (rs) {
-            std::lock_guard<std::mutex> lk(g_rsMx);
-            auto it = g_rootSigHashes.find(rs);
-            v = it != g_rootSigHashes.end() ? it->second : 0xDEAD0000ull;   // unknown -> still deterministic-ish; runtime validates
-        }
-        pod(v);
-    }
-    void inputLayout(const D3D12_INPUT_LAYOUT_DESC& il) {
-        u32(il.NumElements);
-        for (UINT i = 0; i < il.NumElements && il.pInputElementDescs; i++) {
-            const auto& e = il.pInputElementDescs[i];
-            if (e.SemanticName) bytes(e.SemanticName, strlen(e.SemanticName));
-            u32(e.SemanticIndex); u32(e.Format); u32(e.InputSlot); u32(e.AlignedByteOffset);
-            u32(e.InputSlotClass); u32(e.InstanceDataStepRate);
-        }
-    }
-    void streamOutput(const D3D12_STREAM_OUTPUT_DESC& so) {
-        u32(so.NumEntries); u32(so.NumStrides); u32(so.RasterizedStream);
-        for (UINT i = 0; i < so.NumEntries && so.pSODeclaration; i++) {
-            const auto& d = so.pSODeclaration[i];
-            u32(d.Stream); if (d.SemanticName) bytes(d.SemanticName, strlen(d.SemanticName));
-            u32(d.SemanticIndex); pod(d.StartComponent); pod(d.ComponentCount); pod(d.OutputSlot);
-        }
-        for (UINT i = 0; i < so.NumStrides && so.pBufferStrides; i++) u32(so.pBufferStrides[i]);
-    }
-    void viewInstancing(const D3D12_VIEW_INSTANCING_DESC& vi) {
-        u32(vi.ViewInstanceCount); u32(vi.Flags);
-        for (UINT i = 0; i < vi.ViewInstanceCount && vi.pViewInstanceLocations; i++) pod(vi.pViewInstanceLocations[i]);
-    }
-};
-
-static uint64_t HashGraphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
-    Hasher H; H.u32('G');
-    H.rootSig(d.pRootSignature);
-    H.bytecode(d.VS); H.bytecode(d.PS); H.bytecode(d.DS); H.bytecode(d.HS); H.bytecode(d.GS);
-    H.streamOutput(d.StreamOutput);
-    H.pod(d.BlendState); H.u32(d.SampleMask); H.pod(d.RasterizerState); H.pod(d.DepthStencilState);
-    H.inputLayout(d.InputLayout);
-    H.u32(d.IBStripCutValue); H.u32(d.PrimitiveTopologyType);
-    H.u32(d.NumRenderTargets); H.bytes(d.RTVFormats, sizeof(d.RTVFormats)); H.u32(d.DSVFormat);
-    H.pod(d.SampleDesc); H.u32(d.NodeMask); H.u32(d.Flags & ~D3D12_PIPELINE_STATE_FLAG_DEBUG);
-    return H.h;
+Stats GetStats() {
+    Stats s;
+    s.created = g_created; s.loaded = g_loaded; s.stored = g_stored; s.skipped = g_skipped;
+    s.compileMs = g_compileUs / 1000.0;
+    return s;
 }
 
-static uint64_t HashCompute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d) {
-    Hasher H; H.u32('C');
-    H.rootSig(d.pRootSignature);
-    H.bytecode(d.CS); H.u32(d.NodeMask); H.u32(d.Flags & ~D3D12_PIPELINE_STATE_FLAG_DEBUG);
-    return H.h;
-}
-
-// Sub-object types newer than the MinGW / older SDK headers.
-enum : int {
-    SUBOBJ_DEPTH_STENCIL2 = 0x17, SUBOBJ_RASTERIZER1 = 0x1b, SUBOBJ_RASTERIZER2 = 0x1c,
-};
-// Sizes of the newer structs (bytes), see d3d12.h in the Agility SDK.
-enum : size_t { SZ_DEPTH_STENCIL_DESC2 = 60, SZ_RASTERIZER_DESC1 = 44, SZ_RASTERIZER_DESC2 = 40 };
-
-// Returns 0 on failure (unknown subobject).
-static uint64_t HashStream(const D3D12_PIPELINE_STATE_STREAM_DESC& sd, bool& isCompute) {
-    Hasher H; H.u32('S');
-    isCompute = false;
-    const uint8_t* p   = (const uint8_t*)sd.pPipelineStateSubobjectStream;
-    const uint8_t* end = p + sd.SizeInBytes;
-    const size_t ptrAlign = sizeof(void*);
-    auto alignUp = [](size_t v, size_t a) { return (v + a - 1) & ~(a - 1); };
-
-    while (p + sizeof(UINT) <= end) {
-        UINT type = *(const UINT*)p;
-        size_t dataSize = 0, dataAlign = 4;
-        switch (type) {
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: dataSize = sizeof(void*); dataAlign = ptrAlign; break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
-            dataSize = sizeof(D3D12_SHADER_BYTECODE); dataAlign = ptrAlign; break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: dataSize = sizeof(D3D12_STREAM_OUTPUT_DESC); dataAlign = ptrAlign; break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: dataSize = sizeof(D3D12_BLEND_DESC); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: dataSize = sizeof(UINT); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER: dataSize = sizeof(D3D12_RASTERIZER_DESC); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: dataSize = sizeof(D3D12_DEPTH_STENCIL_DESC); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: dataSize = sizeof(D3D12_INPUT_LAYOUT_DESC); dataAlign = ptrAlign; break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: dataSize = sizeof(UINT); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: dataSize = sizeof(UINT); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: dataSize = sizeof(D3D12_RT_FORMAT_ARRAY); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: dataSize = sizeof(DXGI_FORMAT); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC: dataSize = sizeof(DXGI_SAMPLE_DESC); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK: dataSize = sizeof(UINT); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: dataSize = sizeof(D3D12_CACHED_PIPELINE_STATE); dataAlign = ptrAlign; break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: dataSize = sizeof(UINT); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: dataSize = sizeof(D3D12_DEPTH_STENCIL_DESC1); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: dataSize = sizeof(D3D12_VIEW_INSTANCING_DESC); dataAlign = ptrAlign; break;
-        case SUBOBJ_DEPTH_STENCIL2: dataSize = SZ_DEPTH_STENCIL_DESC2; break;
-        case SUBOBJ_RASTERIZER1:    dataSize = SZ_RASTERIZER_DESC1; break;
-        case SUBOBJ_RASTERIZER2:    dataSize = SZ_RASTERIZER_DESC2; break;
-        default:
-            LOGV("D3D12: unknown PSO stream subobject type %u - not caching", type);
-            return 0;
-        }
-        const uint8_t* data = p + alignUp(sizeof(UINT), dataAlign);
-        size_t total = alignUp((data - p) + dataSize, ptrAlign);
-        if (p + total > end) return 0;
-
-        H.u32(type);
-        switch (type) {
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: H.rootSig(*(ID3D12RootSignature* const*)data); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: isCompute = true; [[fallthrough]];
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
-            H.bytecode(*(const D3D12_SHADER_BYTECODE*)data); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: H.streamOutput(*(const D3D12_STREAM_OUTPUT_DESC*)data); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:  H.inputLayout(*(const D3D12_INPUT_LAYOUT_DESC*)data); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: H.viewInstancing(*(const D3D12_VIEW_INSTANCING_DESC*)data); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: break; // driver blob, not part of identity
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: H.u32(*(const UINT*)data & ~D3D12_PIPELINE_STATE_FLAG_DEBUG); break;
-        default: H.bytes(data, dataSize); break;
-        }
-        p += total;
-    }
-    return H.h;
+static void LogStats() {
+    Stats s = GetStats();
+    LOGI("D3D12: session stats - hits=%ld misses(compiled)=%ld stored=%ld skipped=%ld, %.0f ms spent compiling",
+         s.loaded, s.created, s.stored, s.skipped, s.compileMs);
 }
 
 static void MakeName(wchar_t out[32], uint64_t h) { swprintf(out, 32, L"usc_%016llx", (unsigned long long)h); }
@@ -362,10 +267,34 @@ static void MakeName(wchar_t out[32], uint64_t h) { swprintf(out, 32, L"usc_%016
 static HRESULT STDMETHODCALLTYPE Hook_CreateRootSignature(ID3D12Device* self, UINT nodeMask, const void* blob, SIZE_T blobLen, REFIID riid, void** ppv) {
     HRESULT hr = g_origCreateRootSig(self, nodeMask, blob, blobLen, riid, ppv);
     if (SUCCEEDED(hr) && ppv && *ppv && blob && blobLen) {
-        uint64_t h = FNV1a64(blob, blobLen);
-        std::lock_guard<std::mutex> lk(g_rsMx);
-        g_rootSigHashes[*ppv] = h;
-        if (g_rootSigHashes.size() > 65536) g_rootSigHashes.clear(); // pathological; keep bounded
+        psohash::RememberRootSignature(*ppv, blob, blobLen);
+    }
+    return hr;
+}
+
+// Common path: load from the library, otherwise compile (timed) and store.
+template <class Load, class Create>
+static HRESULT Cached(Library& L, uint64_t hash, void** ppv, Load load, Create create) {
+    g_lastPsoMs = GetTickCount64();
+    wchar_t name[32]; MakeName(name, hash);
+    {
+        std::shared_lock<std::shared_timed_mutex> lk(L.rw);
+        std::lock_guard<std::mutex> samePso(g_loadMx[hash % std::size(g_loadMx)]);
+        HRESULT hr = load(name);
+        if (SUCCEEDED(hr)) { g_loaded++; return hr; }
+    }
+    LARGE_INTEGER t0, t1, freq;
+    QueryPerformanceCounter(&t0);
+    HRESULT hr = create();
+    QueryPerformanceCounter(&t1);
+    g_lastPsoMs = GetTickCount64();
+    if (SUCCEEDED(hr) && *ppv) {
+        g_created++;
+        if (QueryPerformanceFrequency(&freq)) g_compileUs += (t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart;
+        std::shared_lock<std::shared_timed_mutex> lk(L.rw);
+        HRESULT shr = L.lib->StorePipeline(name, (ID3D12PipelineState*)*ppv);
+        if (SUCCEEDED(shr)) { g_stored++; L.dirty = true; L.storedSinceSave++; }
+        else LOGV("D3D12: StorePipeline failed 0x%08X", (unsigned)shr); // e.g. another thread stored it first
     }
     return hr;
 }
@@ -375,22 +304,9 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateGraphicsPipelineState(ID3D12Device* 
     ReentryGuard g;
     auto L = GetLibrary(self);
     if (!L) return g_origCreateGraphics(self, desc, riid, ppv);
-
-    wchar_t name[32]; MakeName(name, HashGraphics(*desc));
-    {
-        std::shared_lock<std::shared_timed_mutex> lk(L->rw);
-        HRESULT hr = L->lib->LoadGraphicsPipeline(name, desc, riid, ppv);
-        if (SUCCEEDED(hr)) { Bump(&Stats::loaded); return hr; }
-    }
-    HRESULT hr = g_origCreateGraphics(self, desc, riid, ppv);
-    if (SUCCEEDED(hr) && *ppv) {
-        Bump(&Stats::created);
-        std::shared_lock<std::shared_timed_mutex> lk(L->rw);
-        HRESULT shr = L->lib->StorePipeline(name, (ID3D12PipelineState*)*ppv);
-        if (SUCCEEDED(shr)) { Bump(&Stats::stored); L->dirty = true; L->storedSinceSave++; }
-        else LOGV("D3D12: StorePipeline(graphics) failed 0x%08X", (unsigned)shr);
-    }
-    return hr;
+    return Cached(*L, psohash::HashGraphics(*desc), ppv,
+        [&](const wchar_t* name) { return L->lib->LoadGraphicsPipeline(name, desc, riid, ppv); },
+        [&] { return g_origCreateGraphics(self, desc, riid, ppv); });
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_CreateComputePipelineState(ID3D12Device* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
@@ -398,22 +314,9 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateComputePipelineState(ID3D12Device* s
     ReentryGuard g;
     auto L = GetLibrary(self);
     if (!L) return g_origCreateCompute(self, desc, riid, ppv);
-
-    wchar_t name[32]; MakeName(name, HashCompute(*desc));
-    {
-        std::shared_lock<std::shared_timed_mutex> lk(L->rw);
-        HRESULT hr = L->lib->LoadComputePipeline(name, desc, riid, ppv);
-        if (SUCCEEDED(hr)) { Bump(&Stats::loaded); return hr; }
-    }
-    HRESULT hr = g_origCreateCompute(self, desc, riid, ppv);
-    if (SUCCEEDED(hr) && *ppv) {
-        Bump(&Stats::created);
-        std::shared_lock<std::shared_timed_mutex> lk(L->rw);
-        HRESULT shr = L->lib->StorePipeline(name, (ID3D12PipelineState*)*ppv);
-        if (SUCCEEDED(shr)) { Bump(&Stats::stored); L->dirty = true; L->storedSinceSave++; }
-        else LOGV("D3D12: StorePipeline(compute) failed 0x%08X", (unsigned)shr);
-    }
-    return hr;
+    return Cached(*L, psohash::HashCompute(*desc), ppv,
+        [&](const wchar_t* name) { return L->lib->LoadComputePipeline(name, desc, riid, ppv); },
+        [&] { return g_origCreateCompute(self, desc, riid, ppv); });
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_CreatePipelineState(ID3D12Device2* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppv) {
@@ -422,30 +325,16 @@ static HRESULT STDMETHODCALLTYPE Hook_CreatePipelineState(ID3D12Device2* self, c
     auto L = GetLibrary(self);
     if (!L) return g_origCreateStream(self, desc, riid, ppv);
 
-    bool isCompute = false;
-    uint64_t h = HashStream(*desc, isCompute);
-    if (!h) { Bump(&Stats::skipped); return g_origCreateStream(self, desc, riid, ppv); }
-
     // Stream PSOs need ID3D12PipelineLibrary1::LoadPipeline
+    uint64_t h = psohash::HashStream(*desc);
     ID3D12PipelineLibrary1* lib1 = nullptr;
-    if (FAILED(L->lib->QueryInterface(__uuidof(ID3D12PipelineLibrary1), (void**)&lib1)) || !lib1) {
-        Bump(&Stats::skipped);
+    if (!h || FAILED(L->lib->QueryInterface(__uuidof(ID3D12PipelineLibrary1), (void**)&lib1)) || !lib1) {
+        g_skipped++;
         return g_origCreateStream(self, desc, riid, ppv);
     }
-    wchar_t name[32]; MakeName(name, h);
-    {
-        std::shared_lock<std::shared_timed_mutex> lk(L->rw);
-        HRESULT hr = lib1->LoadPipeline(name, desc, riid, ppv);
-        if (SUCCEEDED(hr)) { Bump(&Stats::loaded); lib1->Release(); return hr; }
-    }
-    HRESULT hr = g_origCreateStream(self, desc, riid, ppv);
-    if (SUCCEEDED(hr) && *ppv) {
-        Bump(&Stats::created);
-        std::shared_lock<std::shared_timed_mutex> lk(L->rw);
-        HRESULT shr = lib1->StorePipeline(name, (ID3D12PipelineState*)*ppv);
-        if (SUCCEEDED(shr)) { Bump(&Stats::stored); L->dirty = true; L->storedSinceSave++; }
-        else LOGV("D3D12: StorePipeline(stream) failed 0x%08X", (unsigned)shr);
-    }
+    HRESULT hr = Cached(*L, h, ppv,
+        [&](const wchar_t* name) { return lib1->LoadPipeline(name, desc, riid, ppv); },
+        [&] { return g_origCreateStream(self, desc, riid, ppv); });
     lib1->Release();
     return hr;
 }
@@ -476,6 +365,7 @@ static HRESULT WINAPI Hook_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVE
     if (SUCCEEDED(hr) && ppDevice && *ppDevice) {
         ID3D12Device* dev = nullptr;
         if (SUCCEEDED(((IUnknown*)*ppDevice)->QueryInterface(__uuidof(ID3D12Device), (void**)&dev)) && dev) {
+            g_deviceSeen = true;
             LOGI("D3D12: device created (feature level 0x%X)", fl);
             HookDeviceVTable(dev);
             dev->Release();
@@ -485,22 +375,72 @@ static HRESULT WINAPI Hook_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVE
 }
 
 // ------------------------------------------------------------------ process exit
+static void ReportExit(const char* how, UINT code) {
+    if (g_exitReported.exchange(true)) return;
+    LOGI("Process exiting via %s (code %u) after %.1f s", how, code, (GetTickCount64() - g_startMs) / 1000.0);
+    if (g_deviceSeen) { LogStats(); return; }
+    std::string libs;
+    for (const char* name : { "d3d9.dll", "d3d11.dll", "vulkan-1.dll", "opengl32.dll" })
+        if (GetModuleHandleA(name)) libs += std::string(" ") + name;
+    LOGI("D3D12: no Direct3D 12 device was seen in this process, so there was nothing to cache.%s%s",
+         libs.empty() ? "" : " Other graphics libraries loaded:", libs.c_str());
+    LOGI("If the game ran anyway, it is a different program (launchers often start one from a subfolder): "
+         "the .asi has to be loaded by that one. Only Direct3D 12 pipelines can be cached.");
+}
 static void WINAPI Hook_ExitProcess(UINT code) {
-    SaveAll("ExitProcess");
-    Stats s = GetStats();
-    LOGI("D3D12: session stats - hits=%ld misses(compiled)=%ld stored=%ld skipped=%ld", s.loaded, s.created, s.stored, s.skipped);
+    if (GetConfig().d3d12SaveOnExit) SaveAll("ExitProcess");
+    ReportExit("ExitProcess", code);
     g_origExitProcess(code);
 }
 static BOOL WINAPI Hook_TerminateProcess(HANDLE h, UINT code) {
-    if (h == GetCurrentProcess() || GetProcessId(h) == GetCurrentProcessId()) SaveAll("TerminateProcess");
+    // Unreal usually quits this way.
+    if (h == GetCurrentProcess() || GetProcessId(h) == GetCurrentProcessId()) {
+        if (GetConfig().d3d12SaveOnExit) SaveAll("TerminateProcess");
+        ReportExit("TerminateProcess", code);
+    }
     return g_origTerminateProcess(h, code);
 }
 
+static void ReportChild(const std::wstring& program, const PROCESS_INFORMATION* pi) {
+    LOGI("This process started another program (pid %lu): %s", pi ? pi->dwProcessId : 0, Narrow(program).c_str());
+}
+static BOOL WINAPI Hook_CreateProcessW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta, BOOL inherit,
+                                       DWORD flags, LPVOID env, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
+    const std::wstring program = ProgramOf(app, cmd); // read before Windows can touch the buffer
+    BOOL ok = g_origCreateProcessW(app, cmd, pa, ta, inherit, flags, env, dir, si, pi);
+    const DWORD err = GetLastError();
+    if (ok) ReportChild(program, pi);
+    SetLastError(err);
+    return ok;
+}
+static BOOL WINAPI Hook_CreateProcessA(LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta, BOOL inherit,
+                                       DWORD flags, LPVOID env, LPCSTR dir, LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
+    auto wide = [](LPCSTR a) {
+        std::wstring w;
+        int n = a ? MultiByteToWideChar(CP_ACP, 0, a, -1, nullptr, 0) : 0;
+        if (n > 1) { w.resize(n - 1); MultiByteToWideChar(CP_ACP, 0, a, -1, &w[0], n); }
+        return w;
+    };
+    const std::wstring program = ProgramOf(wide(app).c_str(), wide(cmd).c_str());
+    BOOL ok = g_origCreateProcessA(app, cmd, pa, ta, inherit, flags, env, dir, si, pi);
+    const DWORD err = GetLastError();
+    if (ok) ReportChild(program, pi);
+    SetLastError(err);
+    return ok;
+}
+
 static DWORD WINAPI SaverThread(LPVOID) {
-    int interval = GetConfig().d3d12SaveIntervalSec;
+    const uint64_t interval = (uint64_t)GetConfig().d3d12SaveIntervalSec * 1000;
+    uint64_t last = GetTickCount64();
     for (;;) {
-        Sleep((DWORD)interval * 1000);
+        Sleep(500);
+        const uint64_t lastPso = g_lastPsoMs; // read before the clock, so now >= lastPso
+        const uint64_t now = GetTickCount64();
+        if (now - last < interval) continue;
+        // Serializing holds up PSO creation, so wait for a quiet spell, but not forever.
+        if (now - lastPso < 2000 && now - last < 3 * interval) continue;
         SaveAll("periodic");
+        last = now;
     }
     return 0;
 }
@@ -517,16 +457,19 @@ bool Install() {
         return false;
     }
 
-    if (GetConfig().d3d12SaveOnExit) {
-        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
-        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-        void* ep = kb ? (void*)GetProcAddress(kb, "ExitProcess") : nullptr;
-        if (!ep && k32) ep = (void*)GetProcAddress(k32, "ExitProcess");
-        void* tp = kb ? (void*)GetProcAddress(kb, "TerminateProcess") : nullptr;
-        if (!tp && k32) tp = (void*)GetProcAddress(k32, "TerminateProcess");
-        if (ep) MH_CreateHook(ep, (void*)&Hook_ExitProcess, (void**)&g_origExitProcess);
-        if (tp) MH_CreateHook(tp, (void*)&Hook_TerminateProcess, (void**)&g_origTerminateProcess);
-    }
+    // Process hooks: saving on exit, and the log's explanation of what the process did.
+    g_startMs = GetTickCount64();
+    HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto hook = [&](const char* name, void* detour, void** original) {
+        void* fn = kb ? (void*)GetProcAddress(kb, name) : nullptr;
+        if (!fn && k32) fn = (void*)GetProcAddress(k32, name);
+        if (fn) MH_CreateHook(fn, detour, original);
+    };
+    hook("ExitProcess", (void*)&Hook_ExitProcess, (void**)&g_origExitProcess);
+    hook("TerminateProcess", (void*)&Hook_TerminateProcess, (void**)&g_origTerminateProcess);
+    hook("CreateProcessW", (void*)&Hook_CreateProcessW, (void**)&g_origCreateProcessW);
+    hook("CreateProcessA", (void*)&Hook_CreateProcessA, (void**)&g_origCreateProcessA);
     MH_EnableHook(MH_ALL_HOOKS);
 
     if (GetConfig().d3d12SaveIntervalSec > 0) {
